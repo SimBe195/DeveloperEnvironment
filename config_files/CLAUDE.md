@@ -53,6 +53,21 @@ review checks, turned around into how to write the code.
   invalid input or other runtime conditions. `verify`, `ensure` and `defect()` are fine for
   conditions only a bug can violate, but they too call `abort()` in every CMake build type, so
   never use them for anything input or configuration can trigger.
+- **Build and test in the Apptainer image**
+  `/home/simon/apptainer/images/custom-2026-10-26-ubuntu24.04-pt2.13-cpu.sif`, which has the
+  compiler, CppUnit, SentencePiece, ONNX Runtime and the python `tokenizers` package. Run each
+  command through `apptainer exec <image> ...` from the repository root:
+  ```
+  cmake -S . -B build -DCMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES=/opt/apptek/thirdparty/usr/lib \
+      -DCMAKE_PREFIX_PATH=/opt/apptek/thirdparty/usr/lib/python3.14/site-packages/pybind11/share/cmake \
+      -DONNXRUNTIME_ROOT=/opt/apptek/thirdparty/usr/ -DMODULE_CUDA=OFF -DMODULE_TENSORFLOW=OFF \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=1
+  cmake --build build --parallel 12 --target unit-test
+  build/src/Test/unit-test.linux-x86_64-standard --module=Core   # or suite names, e.g. TestLexicon
+  ```
+  For the unit tests add `-DMODULE_TEST=ON`, for the SentencePiece tokenizer
+  `-DMODULE_SENTENCEPIECE=ON -DSENTENCEPIECE_ROOT=/opt/apptek/thirdparty/usr`; both are off by
+  default. Use a separate build directory if `build` was configured outside the image.
 
 ## Documentation
 
@@ -72,6 +87,17 @@ review checks, turned around into how to write the code.
   tests) and say which ran and which did not, with the error.
 - **Report what was done plainly**: what changed, what was verified, what was skipped, and what is
   still open.
+- **Builds use at most 12 parallel jobs.** More runs my machine out of memory. Pass the limit
+  explicitly (`-j12`, `cmake --build ... --parallel 12`, `CMAKE_BUILD_PARALLEL_LEVEL=12`,
+  `MAX_JOBS=12` for pip builds), since Ninja and others default to all cores. Run at most one build
+  at a time.
+
+## Git
+
+- **Never force-push.**
+- **Merge, don't rebase.** To bring a branch up to date, merge the base branch into it with a merge
+  commit. Rebasing is often messy, so rebase only when you are sure it applies cleanly and doesn't
+  need a force-push, i.e. the commits haven't been pushed yet.
 
 ## Tests
 
