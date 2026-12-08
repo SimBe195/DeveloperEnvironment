@@ -52,6 +52,7 @@ Read `contributing.md` in the repository root and check the changes against it. 
 
 ### Artefacts
 - Follow `.agents/skills/artefact-repository/references/adding.md` ("Protect existing artefacts", "Keep construction light and builds independent", "Preserve history and provenance", "Respect namespace restrictions", "Preserve repository invariants"). Key points: the value an existing artefact builds is a compatibility contract (also through shared base classes and defaults); constructors are light and `build()` is idempotent and returns fresh mutable objects; replaced artefacts are deprecated with a `replacement`; `created_by_config` points to the producing setup; descriptions are useful; no additions to deprecated namespaces.
+- New artefacts are standalone: an artefact built in code from an older legacy artefact (transforming its flow, deriving its kwargs through a helper) instead of directly is a **Deliberate?** point. Using its files or listing it in `related_artefacts` is fine.
 - Sampling-rate namespaces use the `f8kHz`/`f16kHz`/`f8kHz_as_16kHz`/`mbw` convention. Names and namespaces of `prod` and `test_set` artefacts are anonymized (no customer names).
 - For production models, check that companion changes are present where recent history shows them (e.g. `meta/prod_models.py`, deployment tests, manifests).
 
