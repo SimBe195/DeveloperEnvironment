@@ -25,13 +25,13 @@ Every task has a project, one kind tag and a priority; machine and hold tags are
 
 - **Project:** the repository or area. The project names, their repositories and how to choose
   between them are in `~/.dstask/todo/conventions.md`; read it before adding or moving a task.
-- **Kind**, in triage order:
+- **Kind**, in triage order (`todo next` sorts by priority first, then by this order):
   1. `+exp-check`: an experiment finished; analyse the results, maybe set up follow-ups
   2. `+feedback`: one of my PRs got review comments to address
   3. `+review`: someone's PR waits for my first review
   4. `+rereview`: someone addressed my review; review again
-  5. `+impl`, `+exp-setup`, `+research`, `+writing`: new work, ordered by priority
-  6. `+thesis`: when nothing else is open
+  5. `+impl`, `+exp-setup`, `+research`, `+writing`: new work
+  6. `+thesis`: thesis work
 - **Machine:** `+local`, `+apptek`, `+autoeval`, `+uni`, where the work has to happen. Leave it off
   if any machine will do.
 - **Hold tags**, never suggested as next: `+exp-running` (a Sisyphus manager runs), `+mypr` (my PR

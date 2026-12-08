@@ -41,9 +41,9 @@ from pathlib import Path
 MACHINES = ("local", "apptek", "autoeval", "uni")
 MACHINE_FILE = Path.home() / ".config/todo/machine"
 
-# Triage order: experiments first because they block on compute time, then other people's waiting
-# time, then new work. A task belongs to the earliest tier of its tags; one without a kind tag
-# counts as new work.
+# Triage order within a priority: experiments first because they block on compute time, then other
+# people's waiting time, then new work. A task belongs to the earliest tier of its tags; one without
+# a kind tag counts as new work.
 TIERS = (
     ("Check finished experiments", {"exp-check"}),
     ("Address feedback on my PRs", {"feedback"}),
@@ -178,7 +178,7 @@ def tier(task: dict) -> int | None:
 def sort_key(task: dict, here: str) -> tuple:
     elsewhere = any(m in task["tags"] for m in MACHINES if m != here)
     due = task["due"] if task["due"] != NO_DUE else "9999"
-    return (tier(task), task["priority"], elsewhere, due, task["created"])
+    return (task["priority"], tier(task), elsewhere, due, task["created"])
 
 
 def ranked(tasks: list[dict], here: str) -> list[dict]:
@@ -507,7 +507,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         shown.update(t["uuid"] for t in section)
         if section:
             print(f"## {title}")
-            print("\n".join(line(t) for t in sorted(section, key=lambda t: sort_key(t, here)[1:])) + "\n")
+            print("\n".join(line(t) for t in sorted(section, key=lambda t: sort_key(t, here))) + "\n")
 
 
 def edit_fields(task: dict, fields: dict[str, str]) -> None:
