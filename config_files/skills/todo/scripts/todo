@@ -73,7 +73,7 @@ CONFIG = "todo/config.json"
 SCOPES = ("all", "involved")
 REPOS: dict[str, tuple[str, str, str | None, str]] = {}
 PROJECT_REPOS: dict[str, str] = {}
-CLONE_URLS = {"github": "https://github.com/{repo}.git", "bitbucket": "git@bitbucket.org:{repo}.git"}
+CLONE_URLS = {"github": "https://github.com/{repo}.git", "bitbucket": "git@ssh.bitbucket.org:{repo}.git"}
 CLONE_URL_ENV = "TODO_CLONE_URL"  # test seam: one URL template for every repository
 # Tags the PR sync sets and removes; all other tags and the priority stay as set by hand.
 PR_TAGS = {"review", "rereview", "feedback", "mypr", "reviewed"}
