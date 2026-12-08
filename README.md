@@ -66,3 +66,6 @@ To make zsh the login shell, run `chsh -s "$(command -v zsh)"`.
 `tests/container_test.sh` runs `install.sh` in an Ubuntu container as a user without root rights and
 checks that it installs everything, asks nothing on a second run, and offers an outdated tool. It needs
 docker and network access.
+
+`tests/todo_test.py` tests the `todo` skill's script against throwaway dstask repositories. It needs
+dstask and git.

@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Work queue on top of dstask, shared between machines through the dstask git repository.
+
+  todo next [-n N] [--json]        the next tasks that need attention, in triage order
+  todo list                        every open task, grouped by triage tier
+  todo note <task> <text>          append a line to a task's note
+  todo sis <task> -- <command...>  run a Sisyphus manager; mark the task exp-running, then exp-check
+  todo skip <task>                 resolve a PR task so the PR sync never brings it back
+  todo link <task> <pr-url>        make the task the PR's task (the sync then tracks and resolves it)
+  todo wait <task> <pr-url>        hold the task until the PR is merged or closed
+  todo checkout <task> [--branch <name>]
+                                   clone the task's PR branch (or a new branch) and print the path
+  todo clean [--yes]               list (and with --yes delete) checkouts whose PR is merged or closed
+  todo send <project> <machine> --kind <kind> <file|->
+                                   leave a message for the agent on <machine>
+  todo inbox                       open messages for this machine
+
+<task> is a local dstask ID or a UUID prefix. IDs differ between machines; use the UUID prefix to
+refer to a task from another machine. Every command syncs the repository first and after changes;
+--offline skips that. `next` and `list` also sync PR tasks from every repository in REPOS whose
+credentials this machine has. See ../SKILL.md for the tag conventions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+MACHINES = ("local", "apptek", "autoeval", "uni")
+MACHINE_FILE = Path.home() / ".config/todo/machine"
+
+# Triage order: experiments first because they block on compute time, then other people's waiting
+# time, then new work. A task belongs to the earliest tier of its tags; one without a kind tag
+# counts as new work.
+TIERS = (
+    ("Check finished experiments", {"exp-check"}),
+    ("Address feedback on my PRs", {"feedback"}),
+    ("Review PRs", {"review"}),
+    ("Re-review PRs", {"rereview"}),
+    ("New work", {"impl", "exp-setup", "research", "writing"}),
+    ("Thesis", {"thesis"}),
+)
+NEW_WORK_TIER = 4
+# Tasks with one of these tags are shown by `list` but never by `next`.
+HOLD_SECTIONS = (
+    ("Running experiments", "exp-running"),
+    ("My PRs awaiting review", "mypr"),
+    ("Reviewed, waiting for the author", "reviewed"),
+    ("Waiting on something else", "waiting"),
+    ("Personal", "personal"),
+)
+HOLD_TAGS = {tag for _, tag in HOLD_SECTIONS}
+NO_DUE = "0001-01-01T00:00:00Z"
+EDITOR_ENV = "TODO_EDIT_FIELDS"
+
+# Repositories whose PRs become tasks, read by load_config() from CONFIG in the (private) task
+# repository: repo -> (host, project, ignore_before, scope). PRs created before ignore_before are left
+# out (tasks that already link such a PR are still updated); scope "all" takes every open PR,
+# "involved" only those I wrote, am asked to review or took part in.
+CONFIG = "todo/config.json"
+SCOPES = ("all", "involved")
+REPOS: dict[str, tuple[str, str, str | None, str]] = {}
+PROJECT_REPOS: dict[str, str] = {}
+CLONE_URLS = {"github": "https://github.com/{repo}.git", "bitbucket": "git@bitbucket.org:{repo}.git"}
+CLONE_URL_ENV = "TODO_CLONE_URL"  # test seam: one URL template for every repository
+# Tags the PR sync sets and removes; all other tags and the priority stay as set by hand.
+PR_TAGS = {"review", "rereview", "feedback", "mypr", "reviewed"}
+WAITING_FOR = "Waiting for: "
+# Test seam: a JSON file {"queried": [repo...], "prs": [normalized PR...]} replacing the API calls.
+PR_FIXTURE_ENV = "TODO_PR_FIXTURE"
+BB_SCRIPT = Path(__file__).resolve().parents[2] / "bitbucket/scripts/bb.sh"
+MESSAGE_KINDS = ("exp-check", "feedback", "review", "rereview", "impl", "exp-setup", "research", "writing")
+
+
+class TodoError(Exception):
+    pass
+
+
+def dstask(*args: str) -> str:
+    result = subprocess.run(["dstask", *args], check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if result.returncode != 0:
+        raise TodoError(f"dstask {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def sync(offline: bool) -> None:
+    if offline:
+        return
+    # Git's directory rename detection takes a status folder whose only task moved (e.g. the last
+    # task in active/ was stopped) as renamed, and then fails to merge a task another machine added
+    # to that folder.
+    subprocess.run(["git", "-C", str(repo_path()), "config", "merge.directoryRenames", "false"], check=True)
+    dstask("sync")
+
+
+def repo_path() -> Path:
+    return Path(os.environ.get("DSTASK_GIT_REPO", Path.home() / ".dstask"))
+
+
+def load_config() -> None:
+    path = repo_path() / CONFIG
+    if not path.exists():
+        raise TodoError(f"{path} is missing; it lists the repositories whose PRs become tasks")
+    try:
+        entries = json.loads(path.read_text())["repos"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise TodoError(f"{path} is not a JSON object with a repos list: {e}") from e
+    names: dict[str, str] = {}
+    for entry in entries:
+        repo, host, project, scope, before = (entry.get(k) for k in
+                                              ("repo", "host", "project", "scope", "ignore_before"))
+        problem = (
+            "repo must be owner/name" if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo))
+            else f"unknown host {host!r}, expected one of {', '.join(CLONE_URLS)}" if host not in CLONE_URLS
+            else "project is missing" if not project
+            else f"unknown scope {scope!r}, expected one of {', '.join(SCOPES)}" if scope not in SCOPES
+            else "ignore_before must be YYYY-MM-DD or null" if before is not None
+            and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(before))
+            else f"{names.get(repo.split('/')[1])} has the same name; checkouts are named after it"
+            if repo.split("/")[1] in names else None)
+        if problem:
+            raise TodoError(f"{path}: {entry.get('repo')}: {problem}")
+        names[repo.split("/")[1]] = repo
+        REPOS[repo] = (host, project, before, scope)
+        PROJECT_REPOS[project] = repo
+
+
+def open_tasks() -> list[dict]:
+    return json.loads(dstask("show-open"))
+
+
+def machine() -> str:
+    name = os.environ.get("TODO_MACHINE")
+    if name is None:
+        if not MACHINE_FILE.exists():
+            raise TodoError(f"{MACHINE_FILE} is missing. Write one of {', '.join(MACHINES)} to it.")
+        name = MACHINE_FILE.read_text().strip()
+    if name not in MACHINES:
+        raise TodoError(f"unknown machine {name!r}; expected one of {', '.join(MACHINES)}")
+    return name
+
+
+def resolve(ref: str, tasks: list[dict]) -> dict:
+    if ref.isdigit() and len(ref) <= 3:  # longer digit strings are UUID prefixes
+        matches = [t for t in tasks if t["id"] == int(ref)]
+    else:
+        matches = [t for t in tasks if t["uuid"].startswith(ref.lower())]
+    if not matches:
+        raise TodoError(f"no open task {ref!r}")
+    if len(matches) > 1:
+        raise TodoError(f"task {ref!r} is ambiguous: " + ", ".join(t["uuid"][:8] for t in matches))
+    return matches[0]
+
+
+def tier(task: dict) -> int | None:
+    tags = set(task["tags"])
+    if tags & HOLD_TAGS:
+        return None
+    for index, (_, kinds) in enumerate(TIERS):
+        if tags & kinds:
+            return index
+    return NEW_WORK_TIER
+
+
+def sort_key(task: dict, here: str) -> tuple:
+    elsewhere = any(m in task["tags"] for m in MACHINES if m != here)
+    due = task["due"] if task["due"] != NO_DUE else "9999"
+    return (tier(task), task["priority"], elsewhere, due, task["created"])
+
+
+def ranked(tasks: list[dict], here: str) -> list[dict]:
+    return sorted((t for t in tasks if tier(t) is not None), key=lambda t: sort_key(t, here))
+
+
+def line(task: dict) -> str:
+    tags = " ".join("+" + t for t in task["tags"])
+    due = f"  due {task['due'][:10]}" if task["due"] != NO_DUE else ""
+    project = task["project"] or "-"
+    return f"{task['id']:>3} {task['uuid'][:8]} {task['priority']} {project:<15} {task['summary']}  [{tags}]{due}"
+
+
+# --- PR sync ---------------------------------------------------------------------------------------
+# A normalized PR: repo, number, url, title, created, branch, source_repo (where the branch lives),
+# mine (I am the author), review_requested_at (when my review was last requested), last_commit (latest non-merge
+# commit), my_last_activity (my latest comment, review or approval) and others_last_feedback (latest
+# comment or review by someone else that is not an approval). Times are UTC strings
+# "YYYY-MM-DDTHH:MM:SSZ" or None, so they compare as strings.
+
+
+def utc(timestamp: str | None) -> str | None:
+    if not timestamp:
+        return None
+    parsed = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    return parsed.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pr_tags(pr: dict) -> set[str]:
+    if pr["mine"]:
+        answered = max(filter(None, [pr["last_commit"], pr["my_last_activity"]]), default="")
+        feedback = pr["others_last_feedback"]
+        return {"feedback"} if feedback and feedback > answered else {"mypr"}
+    if not pr["my_last_activity"]:
+        return {"review"}
+    # A request stays pending after a plain comment; only one made after my activity is a re-request.
+    newer = [t for t in (pr["last_commit"], pr["review_requested_at"]) if t]
+    if any(t > pr["my_last_activity"] for t in newer):
+        return {"rereview"}
+    return {"reviewed"}
+
+
+def pr_url(task: dict) -> str | None:
+    first = task["notes"].split("\n", 1)[0]
+    return first[len("PR: "):].strip() if first.startswith("PR: ") else None
+
+
+def repo_of(url: str) -> str | None:
+    return next((repo for repo in REPOS if f"/{repo}/" in url or url.rstrip("/").endswith(f"/{repo}")
+                 or url.endswith((f":{repo}.git", f"/{repo}.git"))), None)
+
+
+def waiting_for(task: dict) -> list[str]:
+    return [l[len(WAITING_FOR):].strip() for l in task["notes"].split("\n") if l.startswith(WAITING_FOR)]
+
+
+GITHUB_PR_FIELDS = """
+  number url title createdAt headRefName author { login }
+  headRepository { nameWithOwner }
+  commits(last: 50) { nodes { commit { committedDate parents { totalCount } } } }
+  reviews(last: 100) { nodes { author { login __typename } state submittedAt } }
+  comments(last: 100) { nodes { author { login __typename } createdAt } }
+  timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 50) {
+    nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } }
+  }
+"""
+
+
+def github_query(query: str, **variables: str) -> dict:
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        cmd += ["-F", f"{key}={value}"]
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise TodoError(f"GitHub query failed:\n{result.stdout}{result.stderr}")
+    return json.loads(result.stdout)["data"]
+
+
+def github_pr(node: dict, repo: str, me: str) -> dict:
+    activity = [(r["author"], r["submittedAt"], r["state"]) for r in node["reviews"]["nodes"]]
+    activity += [(c["author"], c["createdAt"], "COMMENTED") for c in node["comments"]["nodes"]]
+    activity = [(a, t, st) for a, t, st in activity if a and t]  # deleted users, pending reviews
+    commits = [c["commit"] for c in node["commits"]["nodes"]]
+    requested = [utc(e["createdAt"]) for e in node["timelineItems"]["nodes"]
+                 if (e.get("requestedReviewer") or {}).get("login") == me]
+    return {
+        "repo": repo, "number": node["number"], "url": node["url"], "title": node["title"],
+        "created": utc(node["createdAt"]), "branch": node["headRefName"],
+        "source_repo": (node["headRepository"] or {}).get("nameWithOwner", repo),
+        "mine": (node["author"] or {}).get("login") == me, "review_requested_at": max(requested, default=None),
+        "last_commit": max((utc(c["committedDate"]) for c in commits if c["parents"]["totalCount"] == 1),
+                           default=None),
+        "my_last_activity": max((utc(t) for a, t, _ in activity if a["login"] == me), default=None),
+        "others_last_feedback": max((utc(t) for a, t, st in activity if a["login"] != me
+                                     and a["__typename"] != "Bot" and st != "APPROVED"), default=None),
+    }
+
+
+def fetch_github(repo: str, scope: str) -> list[dict]:
+    me = subprocess.run(["gh", "api", "user", "--jq", ".login"], check=True, capture_output=True,
+                        text=True).stdout.strip()
+    if scope == "involved":
+        # One search per way of being involved; "involves" alone misses approvals without a comment.
+        searches = {f"s{i}": f"repo:{repo} is:pr is:open {q}" for i, q in
+                    enumerate(["author:@me", "review-requested:@me", "reviewed-by:@me", "involves:@me"])}
+        query = "query {" + "".join(
+            f'{alias}: search(query: "{q}", type: ISSUE, first: 100) {{ nodes {{ ... on PullRequest {{ {GITHUB_PR_FIELDS} }} }} }}'
+            for alias, q in searches.items()) + "}"
+        data = github_query(query)
+        nodes = {n["url"]: n for alias in searches for n in data[alias]["nodes"]}
+        return [github_pr(n, repo, me) for n in nodes.values()]
+    owner, name = repo.split("/")
+    query = f"""query($owner: String!, $name: String!, $after: String) {{
+      repository(owner: $owner, name: $name) {{
+        pullRequests(states: OPEN, first: 50, after: $after) {{
+          pageInfo {{ hasNextPage endCursor }}
+          nodes {{ {GITHUB_PR_FIELDS} }}
+        }}
+      }}
+    }}"""
+    prs, after = [], None
+    while True:
+        variables = {"owner": owner, "name": name, **({"after": after} if after else {})}
+        page = github_query(query, **variables)["repository"]["pullRequests"]
+        prs += [github_pr(node, repo, me) for node in page["nodes"]]
+        if not page["pageInfo"]["hasNextPage"]:
+            return prs
+        after = page["pageInfo"]["endCursor"]
+
+
+def bitbucket(repo: str, path: str) -> dict:
+    absolute = path.startswith("https://")
+    args = ["--abs", path.split("api.bitbucket.org", 1)[1]] if absolute else [path]
+    result = subprocess.run([str(BB_SCRIPT), *args], check=False, capture_output=True, text=True,
+                            env=dict(os.environ, BITBUCKET_SLUG=repo))
+    if result.returncode != 0:
+        raise TodoError(f"Bitbucket request {path} failed:\n{result.stdout}{result.stderr}")
+    return json.loads(result.stdout)
+
+
+def bitbucket_user() -> str | None:
+    """My Bitbucket account UUID, or None if this machine has no Bitbucket credentials."""
+    result = subprocess.run([str(BB_SCRIPT), "--abs", "/2.0/user"], check=False, capture_output=True, text=True)
+    if result.returncode == 0:
+        return json.loads(result.stdout)["uuid"]
+    if "no account email" in result.stderr or "no API token" in result.stderr:
+        return None
+    raise TodoError(f"Bitbucket authentication failed:\n{result.stdout}{result.stderr}")
+
+
+def fetch_bitbucket(repo: str, me: str, cache: dict) -> list[dict]:
+    raw, path = [], "/pullrequests?state=OPEN&pagelen=50&fields=%2Bvalues.participants"
+    while path:
+        page = bitbucket(repo, path)
+        raw += page["values"]
+        path = page.get("next")
+
+    def last_commit(p: dict) -> str | None:
+        url = p["links"]["html"]["href"]
+        if url in cache and cache[url][0] == p["updated_on"]:
+            return cache[url][1]
+        commits = bitbucket(repo, f"/pullrequests/{p['id']}/commits?pagelen=50")["values"]  # newest first
+        latest = next((utc(c["date"]) for c in commits if len(c["parents"]) == 1), None)
+        cache[url] = (p["updated_on"], latest)
+        return latest
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        commits = list(pool.map(last_commit, raw))
+    prs = []
+    for p, latest in zip(raw, commits):
+        participants = [x for x in p["participants"] if x["participated_on"]]
+        prs.append({
+            "repo": repo, "number": p["id"], "url": p["links"]["html"]["href"], "title": p["title"],
+            "created": utc(p["created_on"]), "branch": p["source"]["branch"]["name"],
+            "source_repo": (p["source"]["repository"] or {}).get("full_name", repo),
+            "mine": p["author"]["uuid"] == me, "review_requested_at": None, "last_commit": latest,
+            "my_last_activity": max((utc(x["participated_on"]) for x in participants if x["user"]["uuid"] == me),
+                                    default=None),
+            "others_last_feedback": max((utc(x["participated_on"]) for x in participants
+                                         if x["user"]["uuid"] != me and not x["approved"]), default=None),
+        })
+    return prs
+
+
+def fetch_prs() -> tuple[set[str], list[dict]]:
+    """Open PRs of every repository this machine has credentials for, and the repositories queried."""
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        gh_ok = pool.submit(lambda: subprocess.run(["gh", "auth", "status"], check=False,
+                                                   capture_output=True).returncode == 0)
+        bb_user = pool.submit(bitbucket_user)
+        gh_ok, me = gh_ok.result(), bb_user.result()
+        cache_file = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "todo/bitbucket-commits.json"
+        cache = json.loads(cache_file.read_text()) if cache_file.exists() else {}
+        jobs = {}
+        for repo, (host, _, _, scope) in REPOS.items():
+            if host == "github" and gh_ok:
+                jobs[repo] = pool.submit(fetch_github, repo, scope)
+            elif host == "bitbucket" and me:
+                jobs[repo] = pool.submit(fetch_bitbucket, repo, me, cache)
+        prs = [pr for job in jobs.values() for pr in job.result()]
+    if me:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(cache))
+    skipped = [r for r in REPOS if r not in jobs]
+    if skipped:
+        print("todo: no credentials for the PR sync of " + ", ".join(skipped), file=sys.stderr)
+    return set(jobs), prs
+
+
+def load_prs() -> tuple[set[str], list[dict]]:
+    fixture = os.environ.get(PR_FIXTURE_ENV)
+    if fixture:
+        data = json.loads(Path(fixture).read_text())
+        return set(data["queried"]), data["prs"]
+    return fetch_prs()
+
+
+def sync_prs(offline: bool) -> None:
+    if offline:
+        return
+    queried, prs = load_prs()
+
+    tasks: dict[str, dict] = {}
+    for task in sorted(open_tasks(), key=lambda t: t["created"]):
+        url = pr_url(task)
+        if url and url in tasks:  # created by two machines at once
+            dstask(str(task["id"]), "done")
+        elif url:
+            tasks[url] = task
+    resolved = {pr_url(t) for t in json.loads(dstask("show-resolved"))} - {None}
+
+    changed = False
+    for pr in prs:
+        want = pr_tags(pr)
+        task = tasks.get(pr["url"])
+        if task:
+            have = set(task["tags"])
+            update = [f"+{t}" for t in sorted(want - have)] + [f"-{t}" for t in sorted((have & PR_TAGS) - want)]
+            if update:
+                dstask(str(task["id"]), "modify", *update)
+                changed = True
+            continue
+        _, project, ignore_before, _ = REPOS[pr["repo"]]
+        if pr["url"] in resolved or (ignore_before and pr["created"] < ignore_before):
+            continue
+        create_task(f"{project}#{pr['number']}: {pr['title']}", [f"+{t}" for t in sorted(want)] + [f"project:{project}"],
+                    f"PR: {pr['url']}")
+        changed = True
+    open_urls = {pr["url"] for pr in prs}
+    for url, task in tasks.items():
+        if url not in open_urls and repo_of(url) in queried:
+            dstask(str(task["id"]), "done")
+            changed = True
+    for task in open_tasks():
+        closed = [u for u in waiting_for(task) if u not in open_urls and repo_of(u) in queried]
+        if not closed:
+            continue
+        lines = [f"Waited for: {l[len(WAITING_FOR):].strip()} (closed by {now()[:10]})"
+                 if l.startswith(WAITING_FOR) and l[len(WAITING_FOR):].strip() in closed else l
+                 for l in task["notes"].split("\n")]
+        edit_fields(task, {"notes": "\n".join(lines)})
+        if "waiting" in task["tags"] and len(closed) == len(waiting_for(task)):
+            dstask(str(task["id"]), "modify", "-waiting")
+        changed = True
+    if changed:
+        sync(offline)
+
+
+# --- Commands --------------------------------------------------------------------------------------
+
+
+def cmd_next(args: argparse.Namespace) -> None:
+    here = machine()
+    sync(args.offline)
+    sync_prs(args.offline)
+    tasks = ranked(open_tasks(), here)[: args.n]
+    if args.json:
+        print(json.dumps(tasks, indent=2))
+        return
+    if not tasks:
+        print("Nothing to do.")
+    for task in tasks:
+        print(f"[{TIERS[tier(task)][0]}]\n{line(task)}")
+        if task["notes"]:
+            print("    " + task["notes"].replace("\n", "\n    "))
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    here = machine()
+    sync(args.offline)
+    sync_prs(args.offline)
+    tasks = open_tasks()
+    active = ranked(tasks, here)
+    for index, (title, _) in enumerate(TIERS):
+        section = [t for t in active if tier(t) == index]
+        if section:
+            print(f"## {title}")
+            print("\n".join(line(t) for t in section) + "\n")
+    shown = set()
+    for title, tag in HOLD_SECTIONS:
+        section = [t for t in tasks if tag in t["tags"] and t["uuid"] not in shown]
+        shown.update(t["uuid"] for t in section)
+        if section:
+            print(f"## {title}")
+            print("\n".join(line(t) for t in sorted(section, key=lambda t: sort_key(t, here)[1:])) + "\n")
+
+
+def edit_fields(task: dict, fields: dict[str, str]) -> None:
+    """Sets text fields through `dstask edit`. `dstask note` ignores its text argument in dstask
+    1.0.1 and needs a terminal to edit, and `dstask add` would parse words like +x or P1 in a
+    summary as tags or priority."""
+    env = dict(os.environ, EDITOR=str(Path(__file__).resolve()), **{EDITOR_ENV: json.dumps(fields)})
+    result = subprocess.run(["dstask", str(task["id"]), "edit"], env=env, check=False, capture_output=True,
+                            text=True, stdin=subprocess.DEVNULL)
+    if result.returncode != 0:
+        raise TodoError(f"dstask edit failed:\n{result.stdout}{result.stderr}")
+    after = resolve(task["uuid"], open_tasks())
+    if any(after[k] != v for k, v in fields.items()):
+        raise TodoError(f"task {task['uuid'][:8]} did not change as expected")
+
+
+def edit_fields_in_file(path: str) -> None:
+    """Editor mode for edit_fields: replaces fields of the task YAML that dstask opens."""
+    lines = Path(path).read_text().splitlines()
+    for key, value in json.loads(os.environ[EDITOR_ENV]).items():
+        start = next((i for i, l in enumerate(lines) if l.startswith(key + ":")), None)
+        if start is None:
+            raise TodoError(f"no {key} field in {path}")
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"[A-Za-z_]+:", lines[i])), len(lines))
+        # A JSON string is a valid YAML double-quoted scalar.
+        lines[start:end] = [f"{key}: " + json.dumps(value, ensure_ascii=False)]
+    Path(path).write_text("\n".join(lines) + "\n")
+
+
+def append_note(ref: str, text: str) -> None:
+    task = resolve(ref, open_tasks())
+    edit_fields(task, {"notes": task["notes"] + "\n" + text if task["notes"] else text})
+
+
+def create_task(summary: str, attrs: list[str], notes: str) -> dict:
+    before = {t["uuid"] for t in open_tasks()}
+    dstask("add", "todo-placeholder", *attrs)
+    (task,) = [t for t in open_tasks() if t["uuid"] not in before]
+    edit_fields(task, {"summary": summary, "notes": notes})
+    return task
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    sync(args.offline)
+    append_note(args.task, args.text)
+    sync(args.offline)
+
+
+def now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def sync_with_retries(offline: bool) -> None:
+    for attempt in range(3):
+        try:
+            sync(offline)
+            return
+        except TodoError:
+            if attempt == 2:
+                raise
+            time.sleep(10)
+
+
+def cmd_sis(args: argparse.Namespace) -> int:
+    if not args.command:
+        raise TodoError("no command given after --")
+    here = machine()
+    sync(args.offline)
+    task = resolve(args.task, open_tasks())
+    uuid = task["uuid"]
+    dstask(str(task["id"]), "modify", "-exp-setup", "-exp-check", "+exp-running")
+    command = shlex.join(args.command)
+    append_note(uuid, f"Started {now()} on {here} in {os.getcwd()}: {command}")
+    sync(args.offline)
+
+    started = time.monotonic()
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C stops the manager, not us
+    try:
+        code = subprocess.run(args.command, check=False).returncode
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    hours = (time.monotonic() - started) / 3600
+    status = f"exit code {code}" if code >= 0 else f"killed by signal {-code}"
+
+    sync_with_retries(args.offline)
+    task = resolve(uuid, open_tasks())
+    dstask(str(task["id"]), "modify", "-exp-running", "+exp-check")
+    append_note(uuid, f"Finished {now()} after {hours:.1f} h, {status}")
+    sync_with_retries(args.offline)
+    print(f"todo: task {uuid[:8]} is ready to check ({status})", file=sys.stderr)
+    return code if code >= 0 else 128 - code
+
+
+def cmd_skip(args: argparse.Namespace) -> None:
+    sync(args.offline)
+    task = resolve(args.task, open_tasks())
+    if not pr_url(task):
+        raise TodoError(f"task {task['uuid'][:8]} is not a PR task; resolve it with dstask done")
+    dstask(str(task["id"]), "modify", "+skipped")
+    dstask(str(task["id"]), "done")
+    sync(args.offline)
+
+
+def known_pr_url(url: str) -> str:
+    if not repo_of(url) or not re.search(r"/pull(-requests)?/\d+/?$", url):
+        raise TodoError(f"{url} is not a PR of a repository in REPOS: {', '.join(REPOS)}")
+    return url.rstrip("/")
+
+
+def cmd_link(args: argparse.Namespace) -> None:
+    url = known_pr_url(args.url)
+    sync(args.offline)
+    task = resolve(args.task, open_tasks())
+    if pr_url(task) and pr_url(task) != url:
+        raise TodoError(f"task {task['uuid'][:8]} is already linked to {pr_url(task)}")
+    if not pr_url(task):
+        edit_fields(task, {"notes": f"PR: {url}\n{task['notes']}" if task["notes"] else f"PR: {url}"})
+    for other in open_tasks():
+        if other["uuid"] != task["uuid"] and pr_url(other) == url:
+            dstask(str(other["id"]), "done")
+    sync_prs(args.offline)
+    sync(args.offline)
+
+
+def cmd_wait(args: argparse.Namespace) -> None:
+    url = known_pr_url(args.url)
+    sync(args.offline)
+    task = resolve(args.task, open_tasks())
+    if url not in waiting_for(task):
+        append_note(task["uuid"], WAITING_FOR + url)
+    dstask(str(task["id"]), "modify", "+waiting")
+    sync(args.offline)
+
+
+def git(path: Path, *args: str) -> str:
+    result = subprocess.run(["git", "-C", str(path), *args], check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise TodoError(f"git {' '.join(args)} in {path} failed:\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def clone_url(repo: str, host: str) -> str:
+    """URL of repo, which is in REPOS or a fork of one of them on the same host."""
+    return os.environ.get(CLONE_URL_ENV, CLONE_URLS[host]).format(repo=repo)
+
+
+def checkout_dir(root: str, repo: str, branch: str) -> Path:
+    return Path.home() / root / repo.split("/")[1] / branch.replace("/", "_")
+
+
+def cmd_checkout(args: argparse.Namespace) -> None:
+    here = machine()
+    sync(args.offline)
+    task = resolve(args.task, open_tasks())
+    url = pr_url(task)
+    if url:
+        _, prs = load_prs()
+        pr = next((p for p in prs if p["url"] == url), None)
+        if pr is None:
+            raise TodoError(f"{url} is not among the open PRs")
+        repo, branch, source = pr["repo"], pr["branch"], pr["source_repo"]
+        path = checkout_dir("dev" if pr["mine"] else "review", repo, branch)
+    else:
+        repo = PROJECT_REPOS.get(task["project"])
+        if repo is None:
+            raise TodoError(f"project {task['project'] or '(none)'} has no repository; known: "
+                            + ", ".join(PROJECT_REPOS))
+        if not args.branch:
+            raise TodoError("the task has no PR; give the branch to work on with --branch")
+        branch, source = args.branch, repo
+        path = checkout_dir("dev", repo, branch)
+
+    host = REPOS[repo][0]
+    if path.exists():
+        git(path, "fetch", "--all", "--prune", "-q")
+        if git(path, "status", "--porcelain", "--untracked-files=no"):
+            print(f"todo: {path} has local changes; not updated", file=sys.stderr)
+        elif subprocess.run(["git", "-C", str(path), "rev-parse", "@{u}"], check=False,
+                            capture_output=True).returncode == 0:
+            git(path, "merge", "--ff-only", "-q", "@{u}")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if source != repo:
+            git(path.parent, "clone", "-q", clone_url(repo, host), path.name)
+            git(path, "remote", "add", "fork", clone_url(source, host))
+            git(path, "fetch", "-q", "fork", branch)
+            git(path, "switch", "-q", "-c", branch, "--track", f"fork/{branch}")
+        elif url or git(path.parent, "ls-remote", "--heads", clone_url(repo, host), branch):
+            git(path.parent, "clone", "-q", "--branch", branch, clone_url(repo, host), path.name)
+        else:
+            git(path.parent, "clone", "-q", clone_url(repo, host), path.name)
+            git(path, "switch", "-q", "-c", branch)
+    note = f"Checkout ({here}): {path}"
+    if note not in task["notes"]:
+        append_note(task["uuid"], note)
+        sync(args.offline)
+    print(path)
+
+
+def branch_pr_states(repo: str, branch: str) -> set[str]:
+    """States (OPEN, MERGED, DECLINED, ...) of all PRs from this branch, or empty if there is none."""
+    fixture = os.environ.get(PR_FIXTURE_ENV)
+    if fixture:
+        entries = json.loads(Path(fixture).read_text()).get("branch_prs", [])
+        return {e["state"] for e in entries if e["repo"] == repo and e["branch"] == branch}
+    if REPOS[repo][0] == "github":
+        out = subprocess.run(["gh", "pr", "list", "-R", repo, "--head", branch, "--state", "all", "--json", "state",
+                              "--jq", ".[].state"], check=True, capture_output=True, text=True).stdout
+        return set(out.split())
+    query = urllib.parse.quote(f'source.branch.name="{branch}"')
+    states = "&".join(f"state={st}" for st in ("OPEN", "MERGED", "DECLINED", "SUPERSEDED"))
+    return {p["state"] for p in bitbucket(repo, f"/pullrequests?{states}&q={query}")["values"]}
+
+
+def default_branch(path: Path) -> str:
+    head = ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+    ref = subprocess.run(["git", "-C", str(path), *head], check=False, capture_output=True, text=True)
+    if ref.returncode != 0:  # clones made without it, e.g. by older git versions
+        git(path, "remote", "set-head", "origin", "--auto")
+        return git(path, *head).strip().removeprefix("origin/")
+    return ref.stdout.strip().removeprefix("origin/")
+
+
+def cmd_clean(args: argparse.Namespace) -> None:
+    dirs = {repo.split("/")[1]: repo for repo in REPOS}
+    found = False
+    for root in (Path.home() / "dev", Path.home() / "review"):
+        for repo_dir in sorted(root.glob("*")):
+            if repo_dir.name not in dirs or (repo_dir / ".git").exists():
+                continue
+            for path in sorted(p for p in repo_dir.iterdir() if (p / ".git").exists()):
+                repo = dirs[repo_dir.name]
+                branch = git(path, "branch", "--show-current").strip()
+                if not branch or branch == default_branch(path):
+                    continue  # PRs from forks' branches of that name say nothing about this checkout
+                states = branch_pr_states(repo, branch)
+                if not states or "OPEN" in states:
+                    continue
+                git(path, "fetch", "--all", "--prune", "-q")
+                problems = [name for name, out in (
+                    ("uncommitted or untracked files", git(path, "status", "--porcelain")),
+                    ("stashed changes", git(path, "stash", "list")),
+                    ("commits on no remote", git(path, "log", "--branches", "--not", "--remotes", "--oneline")),
+                ) if out.strip()]
+                found = True
+                state = "/".join(sorted(states)).lower()
+                if problems:
+                    print(f"keep   {path}  (PR {state}, but {', '.join(problems)})")
+                elif args.yes:
+                    shutil.rmtree(path)
+                    print(f"removed {path}  (PR {state})")
+                else:
+                    print(f"remove {path}  (PR {state})")
+    if not found:
+        print("No checkouts of merged or closed PRs.")
+    elif not args.yes:
+        print("Run with --yes to delete the checkouts marked remove.")
+
+
+def message_path(task: dict) -> Path | None:
+    first = task["notes"].split("\n", 1)[0]
+    return repo_path() / first[len("Message: "):].strip() if first.startswith("Message: ") else None
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    here = machine()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.project):
+        raise TodoError(f"invalid project name {args.project!r}; use lowercase letters, digits and dashes")
+    if args.to not in MACHINES:
+        raise TodoError(f"unknown machine {args.to!r}; expected one of {', '.join(MACHINES)}")
+    text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+    if not text.strip():
+        raise TodoError("the message is empty")
+    sync(args.offline)
+    project_dir = repo_path() / "projects" / args.project
+    if not (project_dir / "README.md").exists():
+        raise TodoError(f"{project_dir}/README.md does not exist; create the project README first")
+    messages = project_dir / "messages"
+    messages.mkdir(exist_ok=True)
+    stem = f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H%M%S}-{here}-to-{args.to}"
+    path, n = messages / f"{stem}.md", 1
+    while path.exists():
+        path, n = messages / f"{stem}-{n}.md", n + 1
+    path.write_text(text)
+    first_line = next(l.strip("# ").strip() for l in text.splitlines() if l.strip())
+    task = create_task(f"{args.project} (from {here}): {first_line[:80]}",
+                       [f"+{args.kind}", f"+{args.to}", "+msg", f"project:{args.project}"],
+                       f"Message: {path.relative_to(repo_path())}")
+    sync(args.offline)
+    print(f"Sent as task {task['uuid'][:8]}: {path}")
+
+
+def cmd_inbox(args: argparse.Namespace) -> None:
+    here = machine()
+    sync(args.offline)
+    tasks = [t for t in open_tasks() if "msg" in t["tags"] and here in t["tags"]]
+    if not tasks:
+        print("No messages.")
+    for task in sorted(tasks, key=lambda t: t["created"]):
+        path = message_path(task)
+        print(f"{line(task)}\n--- {path}")
+        print(path.read_text() if path and path.exists() else "(message file missing)")
+
+
+def main() -> int:
+    if EDITOR_ENV in os.environ:
+        edit_fields_in_file(sys.argv[1])
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--offline", action="store_true", help="do not sync the task repository")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("next")
+    p.add_argument("-n", type=int, default=3)
+    p.add_argument("--json", action="store_true")
+    sub.add_parser("list")
+    p = sub.add_parser("note")
+    p.add_argument("task")
+    p.add_argument("text")
+    p = sub.add_parser("sis")
+    p.add_argument("task")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("skip")
+    p.add_argument("task")
+    p = sub.add_parser("send")
+    p.add_argument("project")
+    p.add_argument("to", metavar="machine")
+    p.add_argument("--kind", required=True, choices=MESSAGE_KINDS)
+    p.add_argument("file", help="message file, - for stdin")
+    sub.add_parser("inbox")
+    p = sub.add_parser("link")
+    p.add_argument("task")
+    p.add_argument("url")
+    p = sub.add_parser("wait")
+    p.add_argument("task")
+    p.add_argument("url")
+    p = sub.add_parser("checkout")
+    p.add_argument("task")
+    p.add_argument("--branch")
+    p = sub.add_parser("clean")
+    p.add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    if args.cmd == "sis" and args.command[:1] == ["--"]:
+        args.command = args.command[1:]
+    try:
+        load_config()
+        commands = {"next": cmd_next, "list": cmd_list, "note": cmd_note, "sis": cmd_sis, "skip": cmd_skip,
+                    "send": cmd_send, "inbox": cmd_inbox, "link": cmd_link, "wait": cmd_wait,
+                    "checkout": cmd_checkout, "clean": cmd_clean}
+        return commands[args.cmd](args) or 0
+    except TodoError as e:
+        print(f"todo: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
