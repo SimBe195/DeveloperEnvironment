@@ -69,6 +69,14 @@ review checks, turned around into how to write the code.
   `-DMODULE_SENTENCEPIECE=ON -DSENTENCEPIECE_ROOT=/opt/apptek/thirdparty/usr`; both are off by
   default. Use a separate build directory if `build` was configured outside the image.
 
+### apptek_asr
+
+- **Standalone artefacts, no legacy dependency chains.** Build a new artefact directly (e.g. a feature
+  flow from a `features/` builder, an encoder with its kwargs written out) rather than deriving it in
+  code from an older legacy artefact. Using another artefact's files and listing it in
+  `related_artefacts` is fine. Where a dependency still seems worth it, weigh the trade-offs and ask
+  me.
+
 ## Documentation
 
 - **Concise and useful.** Comments, docstrings, READMEs and commit or PR text say what a reader
