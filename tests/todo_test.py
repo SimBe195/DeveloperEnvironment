@@ -456,6 +456,153 @@ class PrSyncTest(TodoTest):
         self.assertIsNotNone(self.pr_task(7))  # pr_task asserts there is at most one
 
 
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+api = json.load(open(os.environ["FAKE_API"]))["github"]
+args = sys.argv[1:]
+if args[:2] == ["auth", "status"]:
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print(api["user"])
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    print(json.dumps({"data": {"repository": {"pullRequests": {
+        "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": api["prs"]}}}}))
+    sys.exit(0)
+sys.exit(f"fake gh: unexpected {args}")
+"""
+
+FAKE_BB = """#!/usr/bin/env python3
+import json, os, re, sys
+api = json.load(open(os.environ["FAKE_API"]))["bitbucket"]
+args = [a for a in sys.argv[1:] if a != "--abs"]
+path = args[0]
+if path == "/2.0/user":
+    print(json.dumps({"uuid": api["user"]}))
+    sys.exit(0)
+repo = api["repos"][os.environ["BITBUCKET_SLUG"]]
+if path.startswith("/pullrequests?"):
+    print(json.dumps({"values": repo["prs"]}))
+elif m := re.match(r"/pullrequests/(\\d+)/commits", path):
+    print(json.dumps({"values": repo["commits"][m.group(1)]}))
+elif m := re.match(r"/pullrequests/(\\d+)/comments", path):
+    print(json.dumps({"values": repo["comments"].get(m.group(1), [])}))
+else:
+    sys.exit(f"fake bb.sh: unexpected {path}")
+"""
+
+BB_COMMITS = {"7": [{"date": "2026-12-01T10:00:00+00:00", "parents": [{}]}]}
+
+
+class FetchTest(TodoTest):
+    """The PR sync against stand-ins for the gh CLI and the bitbucket skill's bb.sh."""
+
+    ME_GH, ME_BB = "me", "{me}"
+
+    def setUp(self):
+        super().setUp()
+        self.dstask("1", "done")  # the init task
+        root = Path(self.tmp.name)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        for name, text in (("gh", FAKE_GH), ("bb.sh", FAKE_BB)):
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
+        self.api_file = root / "api.json"
+        self.env.pop("TODO_PR_FIXTURE")
+        self.env.update(PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_API=str(self.api_file),
+                        TODO_BB_SCRIPT=str(bin_dir / "bb.sh"))
+        self.config.write_text(json.dumps({"repos": [
+            {"repo": "rwth-i6/rasr", "host": "github", "project": "rasr", "scope": "all", "ignore_before": None},
+            {"repo": "acme/app", "host": "bitbucket", "project": "app", "scope": "all", "ignore_before": None},
+        ]}))
+        self.set_api()
+
+    def set_api(self, gh_prs=(), bb_prs=(), bb_commits=None, bb_comments=None):
+        self.api_file.write_text(json.dumps({
+            "github": {"user": self.ME_GH, "prs": list(gh_prs)},
+            "bitbucket": {"user": self.ME_BB, "repos": {"acme/app": {
+                "prs": list(bb_prs), "commits": bb_commits or {}, "comments": bb_comments or {}}}},
+        }))
+
+    def tags(self, number):
+        self.todo("list")
+        (task,) = [t for t in self.tasks() if t["notes"].startswith("PR: ") and f"/{number}" in t["notes"]]
+        return task["tags"]
+
+    # --- GitHub ---
+
+    def gh_pr(self, reviews=(), author="me", commit="2026-12-01T10:00:00Z"):
+        return {"number": 7, "url": "https://github.com/rwth-i6/rasr/pull/7", "title": "t",
+                "createdAt": "2026-12-01T09:00:00Z", "headRefName": "b", "author": {"login": author},
+                "headRepository": {"nameWithOwner": "rwth-i6/rasr"},
+                "commits": {"nodes": [{"commit": {"committedDate": commit, "parents": {"totalCount": 1}}}]},
+                "reviews": {"nodes": list(reviews)}, "comments": {"nodes": []},
+                "timelineItems": {"nodes": []}}
+
+    def gh_review(self, state, body="", inline=0, who="alice", at="2026-12-02T10:00:00Z"):
+        return {"author": {"login": who, "__typename": "User"}, "state": state, "submittedAt": at,
+                "body": body, "comments": {"totalCount": inline}}
+
+    def test_github_approval_with_a_nit_is_feedback(self):
+        self.set_api(gh_prs=[self.gh_pr([self.gh_review("APPROVED", body="LGTM, but rename x")])])
+        self.assertIn("feedback", self.tags(7))
+
+    def test_github_approval_with_inline_comments_is_feedback(self):
+        self.set_api(gh_prs=[self.gh_pr([self.gh_review("APPROVED", inline=2)])])
+        self.assertIn("feedback", self.tags(7))
+
+    def test_github_plain_approval_is_not_feedback(self):
+        self.set_api(gh_prs=[self.gh_pr([self.gh_review("APPROVED")])])
+        self.assertIn("mypr", self.tags(7))
+
+    def test_github_comment_before_my_last_commit_is_addressed(self):
+        self.set_api(gh_prs=[self.gh_pr([self.gh_review("COMMENTED", body="x")], commit="2026-12-03T10:00:00Z")])
+        self.assertIn("mypr", self.tags(7))
+
+    # --- Bitbucket ---
+
+    def bb_pr(self, participants=(), author=ME_BB, updated="2026-12-02T10:00:00+00:00"):
+        return {"id": 7, "title": "t", "created_on": "2026-12-01T09:00:00+00:00", "updated_on": updated,
+                "author": {"uuid": author}, "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/7"}},
+                "source": {"branch": {"name": "b"}, "repository": {"full_name": "acme/app"}},
+                "participants": list(participants)}
+
+    def bb_participant(self, approved, at="2026-12-02T10:00:00+00:00", who="{alice}"):
+        return {"user": {"uuid": who}, "approved": approved, "participated_on": at}
+
+    def bb_comment(self, at, who="{alice}", deleted=False, pending=False):
+        return {"user": {"uuid": who}, "created_on": at, "deleted": deleted, "pending": pending}
+
+    def test_bitbucket_approver_who_commented_after_my_commit_gave_feedback(self):
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)])], bb_commits=BB_COMMITS,
+                     bb_comments={"7": [self.bb_comment("2026-12-01T12:00:00+00:00")]})
+        self.assertIn("feedback", self.tags(7))
+
+    def test_bitbucket_approver_without_comments_gave_no_feedback(self):
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)])], bb_commits=BB_COMMITS)
+        self.assertIn("mypr", self.tags(7))
+
+    def test_bitbucket_my_reply_answers_the_comment(self):
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)])], bb_commits=BB_COMMITS,
+                     bb_comments={"7": [self.bb_comment("2026-12-01T12:00:00+00:00"),
+                                        self.bb_comment("2026-12-01T13:00:00+00:00", who=self.ME_BB)]})
+        self.assertIn("mypr", self.tags(7))
+
+    def test_bitbucket_deleted_and_draft_comments_are_not_feedback(self):
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)])], bb_commits=BB_COMMITS,
+                     bb_comments={"7": [self.bb_comment("2026-12-01T12:00:00+00:00", deleted=True),
+                                        self.bb_comment("2026-12-01T12:00:00+00:00", pending=True)]})
+        self.assertIn("mypr", self.tags(7))
+
+    def test_bitbucket_new_comment_is_seen_once_the_pr_changes(self):
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)])], bb_commits=BB_COMMITS)
+        self.assertIn("mypr", self.tags(7))
+        self.set_api(bb_prs=[self.bb_pr([self.bb_participant(True)], updated="2026-12-03T10:00:00+00:00")],
+                     bb_commits=BB_COMMITS, bb_comments={"7": [self.bb_comment("2026-12-03T09:00:00+00:00")]})
+        self.assertIn("feedback", self.tags(7))
+
+
 class LinkTest(TodoTest):
     URL = "https://github.com/rwth-i6/rasr/pull/7"
 

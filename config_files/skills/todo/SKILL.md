@@ -57,7 +57,7 @@ priority, other tags (also a `+waiting` set by hand) and the note are left alone
 | someone else's, no comment, review or approval of mine | `+review` |
 | someone else's, a non-merge commit or a new review request after my last activity | `+rereview` |
 | someone else's, nothing new since my last activity | `+reviewed` |
-| mine, a comment or non-approving review by someone else after my last commit and comment | `+feedback` |
+| mine, a comment by someone else after my last commit and comment (also one that comes with an approval; a bare approval is not feedback) | `+feedback` |
 | mine, otherwise | `+mypr` |
 | merged or declined | resolved |
 

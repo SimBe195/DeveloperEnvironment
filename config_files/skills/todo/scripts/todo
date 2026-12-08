@@ -80,7 +80,8 @@ PR_TAGS = {"review", "rereview", "feedback", "mypr", "reviewed"}
 WAITING_FOR = "Waiting for: "
 # Test seam: a JSON file {"queried": [repo...], "prs": [normalized PR...]} replacing the API calls.
 PR_FIXTURE_ENV = "TODO_PR_FIXTURE"
-BB_SCRIPT = Path(__file__).resolve().parents[2] / "bitbucket/scripts/bb.sh"
+BB_SCRIPT = Path(os.environ.get("TODO_BB_SCRIPT",  # test seam
+                               Path(__file__).resolve().parents[2] / "bitbucket/scripts/bb.sh"))
 MESSAGE_KINDS = ("exp-check", "feedback", "review", "rereview", "impl", "exp-setup", "research", "writing")
 
 
@@ -238,7 +239,7 @@ GITHUB_PR_FIELDS = """
   number url title createdAt headRefName author { login }
   headRepository { nameWithOwner }
   commits(last: 50) { nodes { commit { committedDate parents { totalCount } } } }
-  reviews(last: 100) { nodes { author { login __typename } state submittedAt } }
+  reviews(last: 100) { nodes { author { login __typename } state submittedAt body comments { totalCount } } }
   comments(last: 100) { nodes { author { login __typename } createdAt } }
   timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 50) {
     nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } }
@@ -257,7 +258,10 @@ def github_query(query: str, **variables: str) -> dict:
 
 
 def github_pr(node: dict, repo: str, me: str) -> dict:
-    activity = [(r["author"], r["submittedAt"], r["state"]) for r in node["reviews"]["nodes"]]
+    # An approval with text or inline comments carries nits, so it counts as feedback like a comment.
+    activity = [(r["author"], r["submittedAt"],
+                 "APPROVED" if r["state"] == "APPROVED" and not r["body"].strip() and not r["comments"]["totalCount"]
+                 else "COMMENTED") for r in node["reviews"]["nodes"]]
     activity += [(c["author"], c["createdAt"], "COMMENTED") for c in node["comments"]["nodes"]]
     activity = [(a, t, st) for a, t, st in activity if a and t]  # deleted users, pending reviews
     commits = [c["commit"] for c in node["commits"]["nodes"]]
@@ -276,9 +280,20 @@ def github_pr(node: dict, repo: str, me: str) -> dict:
     }
 
 
-def fetch_github(repo: str, scope: str) -> list[dict]:
-    me = subprocess.run(["gh", "api", "user", "--jq", ".login"], check=True, capture_output=True,
-                        text=True).stdout.strip()
+def github_user() -> str | None:
+    """My GitHub login, or None if gh is missing or not logged in on this machine."""
+    try:
+        result = subprocess.run(["gh", "api", "user", "--jq", ".login"], check=False, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if "gh auth login" in result.stderr:
+        return None
+    raise TodoError(f"GitHub authentication failed:\n{result.stdout}{result.stderr}")
+
+
+def fetch_github(repo: str, scope: str, me: str) -> list[dict]:
     if scope == "involved":
         # One search per way of being involved; "involves" alone misses approvals without a comment.
         searches = {f"s{i}": f"repo:{repo} is:pr is:open {q}" for i, q in
@@ -335,46 +350,56 @@ def fetch_bitbucket(repo: str, me: str, cache: dict) -> list[dict]:
         raw += page["values"]
         path = page.get("next")
 
-    def last_commit(p: dict) -> str | None:
+    def details(p: dict) -> tuple[str | None, str | None, str | None]:
+        """Latest non-merge commit, my latest comment and others' latest comment, cached per update."""
         url = p["links"]["html"]["href"]
-        if url in cache and cache[url][0] == p["updated_on"]:
-            return cache[url][1]
+        if url in cache and cache[url][0] == p["updated_on"] and len(cache[url]) == 4:
+            return tuple(cache[url][1:])
         commits = bitbucket(repo, f"/pullrequests/{p['id']}/commits?pagelen=50")["values"]  # newest first
         latest = next((utc(c["date"]) for c in commits if len(c["parents"]) == 1), None)
-        cache[url] = (p["updated_on"], latest)
-        return latest
+        comments, path = [], f"/pullrequests/{p['id']}/comments?pagelen=100"
+        while path:
+            page = bitbucket(repo, path)
+            comments += [c for c in page["values"] if not c["deleted"] and not c.get("pending")]
+            path = page.get("next")
+        mine = max((utc(c["created_on"]) for c in comments if c["user"]["uuid"] == me), default=None)
+        others = max((utc(c["created_on"]) for c in comments if c["user"]["uuid"] != me), default=None)
+        cache[url] = (p["updated_on"], latest, mine, others)
+        return latest, mine, others
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        commits = list(pool.map(last_commit, raw))
+        all_details = list(pool.map(details, raw))
     prs = []
-    for p, latest in zip(raw, commits):
+    for p, (latest, my_comment, others_comment) in zip(raw, all_details):
         participants = [x for x in p["participants"] if x["participated_on"]]
         prs.append({
             "repo": repo, "number": p["id"], "url": p["links"]["html"]["href"], "title": p["title"],
             "created": utc(p["created_on"]), "branch": p["source"]["branch"]["name"],
             "source_repo": (p["source"]["repository"] or {}).get("full_name", repo),
             "mine": p["author"]["uuid"] == me, "review_requested_at": None, "last_commit": latest,
-            "my_last_activity": max((utc(x["participated_on"]) for x in participants if x["user"]["uuid"] == me),
-                                    default=None),
-            "others_last_feedback": max((utc(x["participated_on"]) for x in participants
-                                         if x["user"]["uuid"] != me and not x["approved"]), default=None),
+            # participated_on is an approver's approval time, otherwise the latest comment; comments of
+            # approvers come from the comment list.
+            "my_last_activity": max(filter(None, [my_comment, *(utc(x["participated_on"]) for x in participants
+                                                                if x["user"]["uuid"] == me)]), default=None),
+            "others_last_feedback": max(filter(None, [others_comment, *(utc(x["participated_on"]) for x in participants
+                                                                        if x["user"]["uuid"] != me
+                                                                        and not x["approved"])]), default=None),
         })
     return prs
 
 
 def fetch_prs() -> tuple[set[str], list[dict]]:
     """Open PRs of every repository this machine has credentials for, and the repositories queried."""
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        gh_ok = pool.submit(lambda: subprocess.run(["gh", "auth", "status"], check=False,
-                                                   capture_output=True).returncode == 0)
+    with concurrent.futures.ThreadPoolExecutor(len(REPOS) + 2) as pool:  # all requests at once
+        gh_user = pool.submit(github_user)
         bb_user = pool.submit(bitbucket_user)
-        gh_ok, me = gh_ok.result(), bb_user.result()
+        gh_me, me = gh_user.result(), bb_user.result()
         cache_file = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "todo/bitbucket-commits.json"
         cache = json.loads(cache_file.read_text()) if cache_file.exists() else {}
         jobs = {}
         for repo, (host, _, _, scope) in REPOS.items():
-            if host == "github" and gh_ok:
-                jobs[repo] = pool.submit(fetch_github, repo, scope)
+            if host == "github" and gh_me:
+                jobs[repo] = pool.submit(fetch_github, repo, scope, gh_me)
             elif host == "bitbucket" and me:
                 jobs[repo] = pool.submit(fetch_bitbucket, repo, me, cache)
         prs = [pr for job in jobs.values() for pr in job.result()]
