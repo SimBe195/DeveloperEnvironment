@@ -221,6 +221,11 @@ def pr_tags(pr: dict) -> set[str]:
     return {"reviewed"}
 
 
+def as_owner(pr: dict, task: dict | None) -> dict:
+    """The PR as the sync sees it: a task tagged +takenover makes it mine although someone else opened it."""
+    return {**pr, "mine": True} if task and "takenover" in task["tags"] else pr
+
+
 def pr_url(task: dict) -> str | None:
     first = task["notes"].split("\n", 1)[0]
     return first[len("PR: "):].strip() if first.startswith("PR: ") else None
@@ -436,8 +441,8 @@ def sync_prs(offline: bool) -> None:
 
     changed = False
     for pr in prs:
-        want = pr_tags(pr)
         task = tasks.get(pr["url"])
+        want = pr_tags(as_owner(pr, task))
         if task:
             have = set(task["tags"])
             update = [f"+{t}" for t in sorted(want - have)] + [f"-{t}" for t in sorted((have & PR_TAGS) - want)]
@@ -669,7 +674,7 @@ def cmd_checkout(args: argparse.Namespace) -> None:
         if pr is None:
             raise TodoError(f"{url} is not among the open PRs")
         repo, branch, source = pr["repo"], pr["branch"], pr["source_repo"]
-        path = checkout_dir("dev" if pr["mine"] else "review", repo, branch)
+        path = checkout_dir("dev" if as_owner(pr, task)["mine"] else "review", repo, branch)
     else:
         repo = PROJECT_REPOS.get(task["project"])
         if repo is None:

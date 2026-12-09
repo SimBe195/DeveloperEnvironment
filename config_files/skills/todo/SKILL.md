@@ -66,6 +66,8 @@ review, comment or commit.
 
 - `todo skip <task>`: Simon will not review this PR; the sync never brings it back. Resolving a PR
   task with `dstask done` has the same effect.
+- `dstask <id> modify +takenover`: Simon took over someone else's PR; the sync treats it as his
+  (`+feedback`/`+mypr`, checkout under `~/dev`).
 - `todo link <task> <pr-url>`: the task becomes that PR's task, e.g. a backlog item a teammate
   implemented (it becomes a review task) or my implementation task once its PR is open. Summary,
   priority and note stay; a task the sync had created for the PR is resolved.
@@ -83,6 +85,7 @@ review, comment or commit.
 | Change tags, project, priority | `dstask <id> modify +tag -tag project:x P1`, then `dstask sync` |
 | Run a Sisyphus manager | `todo sis <task> -- <command>` |
 | Never show a PR again | `todo skip <task>` |
+| I took over someone else's PR | `dstask <id> modify +takenover`, then `dstask sync` |
 | The task is this PR now | `todo link <task> <pr-url>` |
 | Hold until a PR closes | `todo wait <task> <pr-url>` |
 | Hold for anything else | `dstask <id> modify +waiting`, and `todo note` on what |
