@@ -74,6 +74,24 @@ review, comment or commit.
 - `todo wait <task> <pr-url>`: hold the task until the PR is merged or closed; the sync then removes
   `+waiting` and notes the date.
 
+## Task IDs and UUIDs
+
+A task has two references, and the commands differ in which one they take:
+
+- **`<id>`, the numeric local ID** (first column of `todo list` and `todo next`). Plain `dstask`
+  takes only this. dstask reads anything else in that position as a filter: `dstask b5944be9 modify
+  -waiting` once removed `+waiting` from every open task, and `dstask b5944be9 done` fails with "no
+  ID(s) specified". IDs are assigned by each machine's dstask and differ between machines, so look the
+  ID up with `todo list` on this machine right before the call, e.g.
+  `todo list | awk '$2 == "b5944be9" {print $1}'`. Never pass a UUID or UUID prefix to `dstask`.
+- **The UUID prefix** (the 8 characters after the ID in `todo list` and `todo next`). The same on
+  every machine. Use it in everything another machine or a later session reads: notes, handoffs,
+  messages, project READMEs.
+
+`<task>` in the `todo` subcommands (`note`, `sis`, `skip`, `link`, `wait`, `checkout`) accepts
+either: digit strings of up to 3 characters are IDs, anything else is a UUID prefix. A prefix that
+matches several tasks is rejected; the 8 characters shown by `todo list` are safe.
+
 ## Commands
 
 | Want | Run |
@@ -95,9 +113,7 @@ review, comment or commit.
 | Message another machine | `todo send <project> <machine> --kind <kind> <file>` |
 | Read messages for this machine | `todo inbox` |
 
-`<task>` is the local ID or a UUID prefix (4+ characters). **IDs differ between machines**: in
-anything another machine reads, such as a note or a handoff, refer to a task by the first 8
-characters of its UUID, which `todo next` and `todo list` show after the ID.
+`<id>` and `<task>` are explained in [Task IDs and UUIDs](#task-ids-and-uuids).
 
 When adding from free text, infer project, kind and priority from the conventions and say what you
 chose. Ask only when the project or kind is unclear.
